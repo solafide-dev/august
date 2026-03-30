@@ -136,6 +136,8 @@ func (as *AugustStore) GetIds() []string {
 
 // GetAll returns all values in the store.
 func (as *AugustStore) GetAll() (map[string]interface{}, error) {
+	as.mu.RLock()
+	defer as.mu.RUnlock()
 
 	if len((*as).data) == 0 {
 		return nil, fmt.Errorf("no data found for store: %s", (*as).name)
@@ -144,8 +146,6 @@ func (as *AugustStore) GetAll() (map[string]interface{}, error) {
 	newSet := make(map[string]interface{})
 
 	for id, val := range (*as).data {
-		as.mu.RLock()
-		defer as.mu.RUnlock()
 		newSet[id] = val.data
 	}
 
@@ -248,7 +248,11 @@ func (as *AugustStore) ValidateId(id string) error {
 func (as *AugustStore) event(name string, id string) {
 	cacheName := fmt.Sprintf("%s::%s::%s", name, (*as).name, id)
 	log.Printf("[EVENT FIRED] %s", cacheName)
+	as.parent.mu.Lock()
 	as.parent.systemModCache = append(as.parent.systemModCache, cacheName)
+	as.parent.mu.Unlock()
+	// eventFunc is invoked outside the lock to prevent deadlocks if the
+	// callback re-enters August methods that acquire the same mutex.
 	(*as).parent.eventFunc(name, (*as).name, id)
 }
 
