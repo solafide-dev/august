@@ -2,9 +2,7 @@
 
 August is a persistant data storage library that is based around folders and flat files (`JSON`, `YAML`, `XML`).
 
-Its main purpose is to provide a data store that prioritizes human readability and portability.
-
-Its initial conception was to provide a data store for the [SimpleWorship](https://github.com/solafide-dev/simpleworship) software, since data sets won't be massive there, but human readability and portability are important.
+Its main purpose is to provide a data store that prioritizes human readability and portability for data sets that are not massive.
 
 ## Usage
 
@@ -13,7 +11,7 @@ Its initial conception was to provide a data store for the [SimpleWorship](https
 aug := august.Init()
 
 // Set some configs (see below for available configs)
-aug.Config(august.Config_Format, "json") // Set the format to yaml (default json)
+aug.Config(august.Config_Format, "json") // Set the format to json (this is the default)
 aug.Config(august.Config_StorageDir, "./storage") // Set the storage directory (default ./storage)
 
 // Setup the optional event fuction. This is useful if you need to subscribe to
@@ -53,7 +51,7 @@ if err != nil {
 
 // Add a person, with the ID "john-doe" to the store.
 // The Set function will create / update the data store file.
-err := people.Set("john-doe", Person{Name: "John Doe", Age: 30})
+err = people.Set("john-doe", Person{Name: "John Doe", Age: 30})
 
 // Alternatively, you can allow august to generate a unique ID for you, if you don't want to manage them yourself.
 id, err := people.New(Person{Name: "Jane Doe", Age: 28}) // ID will contain the new unique ID that was created.
