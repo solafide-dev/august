@@ -292,7 +292,7 @@ func TestLoadSkipsUnsafeFilesAndKeepsGoodData(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(people, "jane-doe.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.loadFromFile("jane-doe"); err == nil {
+	if err := store.syncRecord("jane-doe"); err == nil {
 		t.Fatal("corrupt file should fail to load")
 	}
 	got, err := store.Get("jane-doe")
@@ -548,24 +548,138 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSelfWriteBookkeeping(t *testing.T) {
-	a := Init()
-	a.noteSelfWrite("people", "jane-doe", []byte("abc"))
-	if !a.isSelfWrite("people", "jane-doe", []byte("abc")) {
-		t.Fatal("expected matching self write")
+func TestSyncFollowsTheFile(t *testing.T) {
+	a, dir := newTestAugust(t, "json", false)
+	var events []string
+	a.SetEventFunc(func(event, _, id string) { events = append(events, event+":"+id) })
+	store := registerPeople(t, a)
+	path := filepath.Join(dir, "people", "jane-doe.json")
+	age := func() int {
+		t.Helper()
+		got, err := store.Get("jane-doe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.(Person).Age
 	}
-	if a.isSelfWrite("people", "jane-doe", []byte("xyz")) {
-		t.Fatal("different bytes matched")
+
+	if err := store.Set("jane-doe", Person{Name: "Jane", Age: 28}); err != nil {
+		t.Fatal(err)
 	}
-	a.noteSelfDelete("people", "jane-doe")
-	if a.isSelfWrite("people", "jane-doe", []byte("abc")) {
-		t.Fatal("delete mark still matched a write")
+	own, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !a.consumeSelfDelete("people", "jane-doe") {
-		t.Fatal("expected to consume delete mark")
+	// An event for our own write changes nothing.
+	if err := store.syncRecord("jane-doe"); err != nil {
+		t.Fatal(err)
 	}
-	if a.consumeSelfDelete("people", "jane-doe") {
-		t.Fatal("delete mark consumed twice")
+	if len(events) != 1 {
+		t.Fatalf("own write reported again: %#v", events)
+	}
+
+	// An outside edit loads, and a duplicate event for it is quiet.
+	if err := os.WriteFile(path, []byte(`{"name":"Jane","age":41}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := store.syncRecord("jane-doe"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if age() != 41 || len(events) != 2 {
+		t.Fatalf("age %d events %#v", age(), events)
+	}
+
+	// Putting back the bytes we wrote earlier is still an outside edit.
+	if err := os.WriteFile(path, own, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.syncRecord("jane-doe"); err != nil {
+		t.Fatal(err)
+	}
+	if age() != 28 {
+		t.Fatalf("revert to earlier bytes was skipped, age %d", age())
+	}
+
+	// A late remove event must not drop a record that was written again.
+	if err := store.Delete("jane-doe"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("jane-doe", Person{Name: "Jane", Age: 30}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.syncRecord("jane-doe"); err != nil {
+		t.Fatal(err)
+	}
+	if age() != 30 {
+		t.Fatalf("age %d", age())
+	}
+
+	// A file removed outside drops the record.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.syncRecord("jane-doe"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("jane-doe"); err == nil {
+		t.Fatal("record survived its file")
+	}
+	if last := events[len(events)-1]; last != "delete:jane-doe" {
+		t.Fatalf("events %#v", events)
+	}
+	if len(store.synced) != 0 {
+		t.Fatalf("bookkeeping left behind: %d entries", len(store.synced))
+	}
+}
+
+func TestEmptyFileKeepsRecord(t *testing.T) {
+	a, dir := newTestAugust(t, "yaml", false)
+	store := registerPeople(t, a)
+	if err := store.Set("jane-doe", Person{Name: "Jane", Age: 28}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "people", "jane-doe.yaml"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.syncRecord("jane-doe"); err == nil {
+		t.Fatal("empty file should fail to load")
+	}
+	got, err := store.Get("jane-doe")
+	if err != nil || got.(Person).Age != 28 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestConfigLockedWhileRunning(t *testing.T) {
+	a, dir := newTestAugust(t, "json", false)
+	store := registerPeople(t, a)
+	if err := store.Set("jane-doe", Person{Name: "Jane", Age: 28}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Config(Config_Format, "yaml"); err == nil {
+		t.Fatal("format changed while running")
+	}
+	if err := a.Config(Config_StorageDir, t.TempDir()); err == nil {
+		t.Fatal("storage directory changed while running")
+	}
+	if err := a.Config(Config_Verbose, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run after Close drops records whose files went away in between.
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "people", "jane-doe.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("jane-doe"); err == nil {
+		t.Fatal("record survived a restart without its file")
 	}
 }
 

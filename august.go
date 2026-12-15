@@ -1,7 +1,6 @@
 package august
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -25,9 +24,8 @@ type AugustEventFunc func(event, store, id string)
 //
 // a.mu guards config, the registry, the storage map, started, and eventFunc.
 // Each store guards its own records with AugustStore.mu. Do not acquire a.mu
-// while holding a store lock. selfMu guards selfMods only. watchMu guards
-// watcher and may be held while acquiring a.mu; never acquire watchMu while
-// holding a.mu.
+// while holding a store lock. watchMu guards watcher and may be held while
+// acquiring a.mu; never acquire watchMu while holding a.mu.
 type August struct {
 	mu            sync.RWMutex
 	storeRegistry map[string]reflect.Type
@@ -37,19 +35,8 @@ type August struct {
 	logger        *l.Logger
 	started       bool
 
-	selfMu   sync.Mutex
-	selfMods map[string]selfMod
-
 	watchMu sync.Mutex
 	watcher *fsnotify.Watcher
-}
-
-// selfMod remembers a write or delete this process just performed so the
-// filesystem watcher does not apply that change a second time.
-type selfMod struct {
-	delete  bool
-	hasHash bool
-	hash    [32]byte
 }
 
 type AugustConfigOption string
@@ -87,7 +74,6 @@ func Init() *August {
 		storage:   make(map[string]*AugustStore),
 		eventFunc: func(event, store, id string) {},
 		logger:    l.New(io.Discard, "[August] ", l.LstdFlags|l.Lshortfile),
-		selfMods:  make(map[string]selfMod),
 	}
 }
 
@@ -108,10 +94,18 @@ func (a *August) Verbose() {
 
 // Config sets one configuration option.
 // Format must be json, yaml, or xml. Unknown options and mismatched types
-// return an error instead of panicking.
+// return an error instead of panicking. StorageDir, Format, and FSNotify
+// cannot change while August is running: set them before Run or after Close.
 func (a *August) Config(k AugustConfigOption, v interface{}) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if a.started {
+		switch k {
+		case Config_StorageDir, Config_Format, Config_FSNotify:
+			return fmt.Errorf("config %s cannot change while august is running", k)
+		}
+	}
 
 	field := reflect.ValueOf(&a.config).Elem().FieldByName(k.String())
 	if !field.IsValid() || !field.CanSet() {
@@ -249,6 +243,7 @@ func (a *August) Register(name string, exemplar interface{}) error {
 		name:   name,
 		parent: a,
 		data:   make(map[string]interface{}),
+		synced: make(map[string][32]byte),
 	}
 	started := a.started
 	a.mu.Unlock()
@@ -300,7 +295,8 @@ func validateStoreName(name string) error {
 	return nil
 }
 
-// populateRegistry loads the files already on disk for one store.
+// populateRegistry brings one store in line with the files on disk. Records
+// whose files are gone (possible when Run follows Close) are dropped.
 func (a *August) populateRegistry(name string) error {
 	a.mu.RLock()
 	store := a.storage[name]
@@ -323,6 +319,7 @@ func (a *August) populateRegistry(name string) error {
 	format := a.config.Format
 	a.mu.RUnlock()
 
+	onDisk := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		if !regularFile(entry) {
 			continue
@@ -331,9 +328,18 @@ func (a *August) populateRegistry(name string) error {
 		if !ok {
 			continue
 		}
+		onDisk[id] = true
 		a.logf("Loading file: %s for registry %s as ID %s", entry.Name(), name, id)
-		if err := store.loadFromFile(id); err != nil {
+		if err := store.syncRecord(id); err != nil {
 			a.logf("Error loading file %s: %s", entry.Name(), err)
+		}
+	}
+	for _, id := range store.GetIds() {
+		if onDisk[id] {
+			continue
+		}
+		if err := store.syncRecord(id); err != nil {
+			a.logf("Error checking record %s/%s: %s", name, id, err)
 		}
 	}
 	return nil
@@ -491,49 +497,20 @@ func (a *August) serveWatcher(watcher *fsnotify.Watcher) {
 	}
 }
 
+// handleFSEvent brings one record in line with its file. It does not trust
+// the event kind: editors and operating systems report the same change in
+// different ways, and an event can arrive after a later write. The file
+// itself decides whether the record is loaded, replaced, or dropped.
 func (a *August) handleFSEvent(event fsnotify.Event) {
-	writeLike := event.Has(fsnotify.Create) || event.Has(fsnotify.Write)
-	removeLike := event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename)
-	if !writeLike && !removeLike {
+	if !event.Has(fsnotify.Create) && !event.Has(fsnotify.Write) &&
+		!event.Has(fsnotify.Remove) && !event.Has(fsnotify.Rename) {
 		a.logf("ignored file change event: %s", event)
 		return
 	}
 
 	storeName, id, ok := a.parseEventPath(event.Name)
 	if !ok {
-		a.logf("[FS Notify] invalid file change event: %s", event)
-		return
-	}
-
-	// A rename or remove drops the record. Combined with a write, keep the
-	// record when the file is still there (editors often emit both).
-	if removeLike && !writeLike {
-		a.handleFSRemove(storeName, id, event.Name)
-		return
-	}
-	if _, err := os.Stat(event.Name); err != nil {
-		if os.IsNotExist(err) {
-			a.handleFSRemove(storeName, id, event.Name)
-			return
-		}
-		a.logf("fsnotify stat %s: %s", event.Name, err)
-		return
-	}
-
-	store, err := a.GetStore(storeName)
-	if err != nil {
-		a.logf("[FS Notify] error getting store: %s", err)
-		return
-	}
-	a.logf("[FS Notify] File Modified: %s", event.Name)
-	if err := store.loadFromFile(id); err != nil {
-		a.logf("error loading file: %s", err)
-	}
-}
-
-func (a *August) handleFSRemove(storeName, id, path string) {
-	if a.consumeSelfDelete(storeName, id) {
-		a.logf("[FS Notify] skipping self-triggered delete %s/%s", storeName, id)
+		a.logf("[FS Notify] ignored path: %s", event)
 		return
 	}
 	store, err := a.GetStore(storeName)
@@ -541,9 +518,9 @@ func (a *August) handleFSRemove(storeName, id, path string) {
 		a.logf("[FS Notify] error getting store: %s", err)
 		return
 	}
-	a.logf("[FS Notify] File Deleted: %s", path)
-	if err := store.removeLocal(id); err != nil {
-		a.logf("error deleting record: %s", err)
+	a.logf("[FS Notify] %s", event)
+	if err := store.syncRecord(id); err != nil {
+		a.logf("error syncing %s/%s: %s", storeName, id, err)
 	}
 }
 
@@ -610,51 +587,4 @@ func (a *August) storeDirs() ([]string, error) {
 		dirs = append(dirs, filepath.Join(root, name))
 	}
 	return dirs, nil
-}
-
-func modKey(store, id string) string {
-	return store + "\x00" + id
-}
-
-func (a *August) noteSelfWrite(store, id string, data []byte) {
-	sum := sha256.Sum256(data)
-	a.selfMu.Lock()
-	a.selfMods[modKey(store, id)] = selfMod{hasHash: true, hash: sum}
-	a.selfMu.Unlock()
-}
-
-func (a *August) isSelfWrite(store, id string, data []byte) bool {
-	sum := sha256.Sum256(data)
-	a.selfMu.Lock()
-	defer a.selfMu.Unlock()
-	mark, ok := a.selfMods[modKey(store, id)]
-	return ok && mark.hasHash && !mark.delete && mark.hash == sum
-}
-
-func (a *August) noteSelfDelete(store, id string) {
-	a.selfMu.Lock()
-	a.selfMods[modKey(store, id)] = selfMod{delete: true}
-	a.selfMu.Unlock()
-}
-
-func (a *August) consumeSelfDelete(store, id string) bool {
-	key := modKey(store, id)
-	a.selfMu.Lock()
-	defer a.selfMu.Unlock()
-	mark, ok := a.selfMods[key]
-	if !ok || !mark.delete {
-		return false
-	}
-	delete(a.selfMods, key)
-	return true
-}
-
-func (a *August) clearSelfDelete(store, id string) {
-	key := modKey(store, id)
-	a.selfMu.Lock()
-	defer a.selfMu.Unlock()
-	mark, ok := a.selfMods[key]
-	if ok && mark.delete {
-		delete(a.selfMods, key)
-	}
 }

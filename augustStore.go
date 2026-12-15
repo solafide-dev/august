@@ -1,6 +1,8 @@
 package august
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,11 +15,17 @@ import (
 )
 
 // AugustStore is one named collection of records inside an August instance.
+//
+// synced holds, for each record, the hash of the file bytes the in-memory
+// value was last written to or read from. A filesystem event whose file still
+// has those bytes carries no news and is skipped, which is how August ignores
+// its own writes and duplicate notifications.
 type AugustStore struct {
 	mu     sync.RWMutex
 	parent *August
 	name   string
 	data   map[string]interface{}
+	synced map[string][32]byte
 }
 
 // Set stores a value by id, creating it or replacing the previous value.
@@ -60,7 +68,8 @@ func (as *AugustStore) New(val interface{}) (string, error) {
 	return id, nil
 }
 
-// Get returns a copy of the value stored at id.
+// Get returns a copy of the value stored at id. The copy is shallow: slices,
+// maps, and pointers inside the value still share data with the store.
 func (as *AugustStore) Get(id string) (interface{}, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
@@ -90,8 +99,8 @@ func (as *AugustStore) Delete(id string) error {
 	return nil
 }
 
-// GetIds returns the ids currently in the store. The result is empty when the
-// store has no records.
+// GetIds returns the ids currently in the store, in no particular order. The
+// result is empty when the store has no records.
 func (as *AugustStore) GetIds() []string {
 	as.mu.RLock()
 	defer as.mu.RUnlock()
@@ -137,17 +146,15 @@ func (as *AugustStore) writeRecord(filename, id string, stored interface{}, payl
 	as.mu.Lock()
 	defer as.mu.Unlock()
 
-	prev, exists := as.data[id]
-	as.data[id] = stored
-	as.parent.noteSelfWrite(as.name, id, payload)
 	if err := os.WriteFile(filename, payload, 0644); err != nil {
-		if exists {
-			as.data[id] = prev
-		} else {
-			delete(as.data, id)
-		}
+		// The file may be truncated or partly written, so it no longer
+		// matches anything we know. Memory keeps the previous value.
+		delete(as.synced, id)
 		return false, err
 	}
+	_, exists := as.data[id]
+	as.data[id] = stored
+	as.synced[id] = sha256.Sum256(payload)
 	return !exists, nil
 }
 
@@ -157,32 +164,19 @@ func (as *AugustStore) deleteRecord(filename, id string) error {
 	if _, ok := as.data[id]; !ok {
 		return fmt.Errorf("no value found for id %s in store %s", id, as.name)
 	}
-	as.parent.noteSelfDelete(as.name, id)
 	if err := os.Remove(filename); err != nil && !os.IsNotExist(err) {
-		as.parent.clearSelfDelete(as.name, id)
 		return err
 	}
 	delete(as.data, id)
+	delete(as.synced, id)
 	return nil
 }
 
-// removeLocal drops a record that the filesystem watcher already saw disappear.
-func (as *AugustStore) removeLocal(id string) error {
-	if err := validateID(id); err != nil {
-		return err
-	}
-	as.mu.Lock()
-	if _, ok := as.data[id]; !ok {
-		as.mu.Unlock()
-		return fmt.Errorf("no value found for id %s in store %s", id, as.name)
-	}
-	delete(as.data, id)
-	as.mu.Unlock()
-	as.fire("delete", id)
-	return nil
-}
-
-func (as *AugustStore) loadFromFile(id string) error {
+// syncRecord makes the in-memory record match its file: a new or changed file
+// is loaded, and a record whose file is gone is dropped. The change is
+// reported to the event callback. A file that cannot be read or decoded
+// leaves the record as it was and returns the error.
+func (as *AugustStore) syncRecord(id string) error {
 	if err := validateID(id); err != nil {
 		return err
 	}
@@ -194,46 +188,47 @@ func (as *AugustStore) loadFromFile(id string) error {
 	if err != nil {
 		return err
 	}
-	filename := filepath.Join(dir, id+"."+format)
-	if as.parent != nil {
-		as.parent.logf("Loading file: %s", filename)
-	}
-
-	updated, created, err := as.applyFile(filename, id, format, typ)
-	if err != nil || !updated {
+	eventType, err := as.applyFile(filepath.Join(dir, id+"."+format), id, format, typ)
+	if err != nil || eventType == "" {
 		return err
-	}
-	eventType := "update"
-	if created {
-		eventType = "create"
 	}
 	as.fire(eventType, id)
 	return nil
 }
 
-func (as *AugustStore) applyFile(filename, id, format string, typ reflect.Type) (bool, bool, error) {
+// applyFile returns the event to report, or "" when nothing changed. The file
+// is read under the store lock, so it cannot interleave with Set or Delete.
+func (as *AugustStore) applyFile(filename, id, format string, typ reflect.Type) (string, error) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 
+	_, exists := as.data[id]
 	file, err := os.ReadFile(filename)
-	if err != nil {
-		return false, false, err
+	if os.IsNotExist(err) {
+		if !exists {
+			return "", nil
+		}
+		delete(as.data, id)
+		delete(as.synced, id)
+		return "delete", nil
 	}
-	// Our own Set just wrote these bytes. Memory is already up to date, and
-	// reporting the watcher event would deliver a second update.
-	if as.parent != nil && as.parent.isSelfWrite(as.name, id, file) {
-		return false, false, nil
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(file)
+	if last, ok := as.synced[id]; ok && exists && last == sum {
+		return "", nil
 	}
 	stored, err := decodeStored(format, file, typ)
 	if err != nil {
-		return false, false, err
-	}
-	_, exists := as.data[id]
-	if as.parent != nil {
-		as.parent.clearSelfDelete(as.name, id)
+		return "", err
 	}
 	as.data[id] = stored
-	return true, !exists, nil
+	as.synced[id] = sum
+	if exists {
+		return "update", nil
+	}
+	return "create", nil
 }
 
 func (as *AugustStore) fire(eventName, id string) {
@@ -319,12 +314,14 @@ func decodeStored(format string, file []byte, typ reflect.Type) (interface{}, er
 		asPointer = true
 		base = typ.Elem()
 	}
+	// An empty file is what a reader sees partway through a rewrite. YAML
+	// would decode it as a zero value, so reject it for every format.
+	if len(bytes.TrimSpace(file)) == 0 {
+		return nil, fmt.Errorf("file is empty")
+	}
 	target := reflect.New(base)
 	if err := unmarshalWith(format, file, target.Interface()); err != nil {
 		return nil, err
-	}
-	if !target.IsValid() || target.IsNil() {
-		return nil, fmt.Errorf("stored value is null")
 	}
 	if asPointer {
 		return target.Interface(), nil
